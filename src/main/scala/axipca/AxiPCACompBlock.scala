@@ -20,15 +20,16 @@ case class PCABlockModuleParams( // Note: do not put default value here
                                  iem_rowid_w : Long, // stages the target row for IEM update/verify
                                  iem_pos_w : Long,   // stages the target encoding position (iempos)
                                  iem_verifymode_w : Long, // write 1/0 to level-enable verifyIEM
-                                 iem_data_w : Long,  // write fires a one-cycle updateIEM pulse
-                                 iem_verify_r : Long, // read returns iemdataverify
+                                 iem_data_w : Long,  // stages one IEM row, word by word (multi-word region, like fillup_w)
+                                 iem_commit_w : Long, // commits the staged IEM row: fires a one-cycle updateIEM pulse
+                                 iem_verify_r : Long, // reads back iemdataverify, word by word (multi-word region)
                                  commit_w : Long, // takes rowid and commits the staged row into the input Q
                                  start_feed_w : Long, // start feeding queued rows into the dut
                                  drained_r : Long,
                                  inq_cnt_r : Long, // returns the input Q count
-                                 outq_r : Long,
+                                 outq_r : Long, // reads one output entry, word by word (multi-word region); dequeues on the last word
                                  outq_cnt_r : Long,
-                                 fillup_w : Long, // filling up a row staging buf
+                                 fillup_w : Long, // filling up a row staging buf (multi-word region)
                                  // internal definition
                                  reset_cycles : Int, // soft reset
                                  const1: Long,
@@ -62,11 +63,13 @@ object PCABlockModuleParams {
       const1 = const1, const2 = const2,
       const1_r = 0x10, const2_r = 0x20,
       iem_rowid_w = 0x30, iem_pos_w = 0x40, iem_verifymode_w = 0x50,
-      iem_data_w = 0x60, iem_verify_r = 0x70,
+      iem_commit_w = 0x60,
       commit_w = 0x80, start_feed_w = 0x90,
       drained_r = 0xA0, inq_cnt_r = 0xB0,
-      outq_r = 0xC0, outq_cnt_r = 0xD0,
+      outq_cnt_r = 0xD0,
       fillup_w = 0x1000,
+      iem_data_w = 0x2000, iem_verify_r = 0x3000,
+      outq_r = 0x4000,
       reset_cycles = 8,
       pca_w = cfg.w, pca_h = cfg.h, pca_pxbw = cfg.pxbw,
       pca_m = cfg.m, pca_encbw = cfg.encbw, pca_nblocks = cfg.nblocks,
@@ -86,12 +89,27 @@ object PCABlockModuleParams {
 // IEM (inverse encoding matrix) loading/verification uses a simpler,
 // GWCmdTemplate-style register-trigger interface instead: iem_rowid_w and
 // iem_pos_w are level-held registers (shared by both update and verify).
-// Writing iem_data_w fires a single-cycle updateIEM pulse using the
-// currently staged rowid/pos. iem_verifymode_w level-enables verifyIEM;
-// once enabled, iem_verify_r can be read back repeatedly as rowid/pos are
-// changed (PCACompBlock's internal SRAMs are read every cycle regardless of
-// mode, so by the time an AXI read transaction completes, the address has
-// long since settled -- no extra wait-state logic is needed).
+// One IEM row (width*encbw bits) is wider than a 32-bit AXI register in
+// general, so iem_data_w and iem_verify_r are multi-word regions decoded by
+// address offset, exactly like fillup_w below: writes to iem_data_w stage
+// into a Vec word by word, and a separate write to iem_commit_w fires a
+// single-cycle updateIEM pulse using the staged rowid/pos/data. iem_verify_r
+// is read back the same way, one word per address offset -- no commit is
+// needed on the read side since it just exposes dut.io.iemdataverify
+// directly, so any word can be re-read at any time. iem_verifymode_w
+// level-enables verifyIEM; once enabled, iem_verify_r can be read back
+// repeatedly as rowid/pos are changed (PCACompBlock's internal SRAMs are
+// read every cycle regardless of mode, so by the time an AXI read
+// transaction completes, the address has long since settled -- no extra
+// wait-state logic is needed).
+//
+// The dut's output (m*redbw bits) is likewise generally wider than 32 bits,
+// so outq_r is also a multi-word region. Unlike the staging registers,
+// outputQ is a FIFO: reading a word just slices the current head entry
+// (safe to re-read, nothing is lost), and only reading the *last* word's
+// address actually pops the entry, mirroring how commit_w is the one write
+// that enqueues a staged row. This avoids needing a separate restart/abort
+// command for a read sequence left partway through.
 //
 // updateIEM/verifyIEM are both forced off whenever the input feed FSM is
 // not Idle (i.e. Feeding or Draining): PCACompBlock prioritizes
@@ -109,10 +127,13 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
   val nbytesperrow = nwordsperrow * (axibw / 8)
   val redbw = p.pca_pxbw + p.pca_encbw + log2Ceil(width) + log2Ceil(p.pca_h)
 
-  require(width * p.pca_encbw <= axibw,
-    s"AxiPCACompBlock: iemdata width (width*encbw=${width * p.pca_encbw}) must fit in a single ${axibw}-bit register")
-  require(p.pca_m * redbw <= axibw,
-    s"AxiPCACompBlock: output width (m*redbw=${p.pca_m * redbw}) must fit in a single ${axibw}-bit register")
+  val iembuswidth = width * p.pca_encbw
+  val niemwords = (iembuswidth + axibw - 1) / axibw
+  val nbytesperiem = niemwords * (axibw / 8)
+
+  val outbw = p.pca_m * redbw
+  val nwordsperout = (outbw + axibw - 1) / axibw
+  val nbytesperout = nwordsperout * (axibw / 8)
 
   if (debugprint) {
     // print params, not RTL
@@ -120,6 +141,8 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
     println(f"nbitsperrow : ${nbitsperrow}")
     println(f"nwordsperrow : ${nwordsperrow}")
     println(f"redbw : ${redbw}")
+    println(f"iembuswidth : ${iembuswidth}, niemwords : ${niemwords}")
+    println(f"outbw : ${outbw}, nwordsperout : ${nwordsperout}")
   }
 
   // cycle counter for convenience
@@ -153,7 +176,7 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
   dut.io.out.ready := false.B
 
   val outputQ = withReset(combinedReset) {
-    Module(new Queue(UInt(axibw.W), entries = p.outqsize))
+    Module(new Queue(UInt(outbw.W), entries = p.outqsize))
   }
   outputQ.io.enq.valid := dut.io.out.valid
   outputQ.io.enq.bits := dut.io.out.bits
@@ -236,6 +259,12 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
   val iemPosReg = withReset(combinedReset) { RegInit(0.U(log2Ceil(p.pca_m).W)) }
   val iemVerifyModeReg = withReset(combinedReset) { RegInit(false.B) }
 
+  // staging for one IEM row, word by word (mirrors stagingRowDataReg/fillup_w)
+  val stagingIemDataReg = withReset(combinedReset) {
+    RegInit(VecInit(Seq.fill(niemwords)(0.U(axibw.W))))
+  }
+  val iemDataStagingBits = stagingIemDataReg.asUInt
+
   when(!(inputFeedStatusReg === InputFeedSeq.Feeding && inputQ.io.deq.valid)) {
     dut.io.rowid := iemRowidReg
   }
@@ -293,13 +322,23 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
     }.elsewhen(a === p.iem_verifymode_w.U) {
       if (debugprint) printf("%d: iem_verifymode wr: %d\n", cycles, wHoldDataReg)
       iemVerifyModeReg := wHoldDataReg(0)
-    }.elsewhen(a === p.iem_data_w.U) {
-      if (debugprint) printf("%d: iem_data wr: rowid=%d pos=%d data=%x\n",
-        cycles, iemRowidReg, iemPosReg, wHoldDataReg)
+    }.elsewhen(a === p.iem_commit_w.U) {
+      if (debugprint) printf("%d: iem_commit wr: rowid=%d pos=%d data=%x\n",
+        cycles, iemRowidReg, iemPosReg, iemDataStagingBits)
       dut.io.updateIEM := !feedActive
       dut.io.rowid := iemRowidReg
       dut.io.iempos := iemPosReg
-      dut.io.iemdata := wHoldDataReg
+      dut.io.iemdata := iemDataStagingBits(iembuswidth - 1, 0)
+    }.elsewhen(a >= p.iem_data_w.U &&
+      a < (p.iem_data_w + nbytesperiem).U) {
+      if (niemwords == 1) {
+        if (debugprint) printf("%d: filling iem staging data: %x\n", cycles, wHoldDataReg)
+        stagingIemDataReg(0) := wHoldDataReg
+      } else {
+        val wordoffset = ((a - p.iem_data_w.U) >> 2.U)(log2Ceil(niemwords) - 1, 0)
+        if (debugprint) printf("%d: filling iem staging data: %x at %d\n", cycles, wHoldDataReg, wordoffset)
+        stagingIemDataReg(wordoffset) := wHoldDataReg
+      }
     }.elsewhen(a === p.commit_w.U) {
       if (debugprint) printf("%d: commit wr: rowid=%d\n", cycles, wHoldDataReg)
       stagingRowIDReg := wHoldDataReg
@@ -372,9 +411,17 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
       if (debugprint) printf("%d: reset done rd\n", cycles)
       rdataReg := softResetDoneReg
       rstate := RState.COMPLETED
-    }.elsewhen(araddr === p.iem_verify_r.U) {
-      if (debugprint) printf("%d: iem_verify rd: %x\n", cycles, dut.io.iemdataverify)
-      rdataReg := dut.io.iemdataverify
+    }.elsewhen(araddr >= p.iem_verify_r.U &&
+      araddr < (p.iem_verify_r + nbytesperiem).U) {
+      val verifyWords = dut.io.iemdataverify.pad(niemwords * axibw).asTypeOf(Vec(niemwords, UInt(axibw.W)))
+      if (niemwords == 1) {
+        if (debugprint) printf("%d: iem_verify rd: %x\n", cycles, dut.io.iemdataverify)
+        rdataReg := verifyWords(0)
+      } else {
+        val wordoffset = ((araddr - p.iem_verify_r.U) >> 2.U)(log2Ceil(niemwords) - 1, 0)
+        if (debugprint) printf("%d: iem_verify rd: %x at %d\n", cycles, dut.io.iemdataverify, wordoffset)
+        rdataReg := verifyWords(wordoffset)
+      }
       rstate := RState.COMPLETED
     }.elsewhen(araddr === p.drained_r.U) {
       if (debugprint) printf("%d: drained %d\n", cycles, drainedReg)
@@ -384,12 +431,19 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
       if (debugprint) printf("%d: inqcnt rd %d\n", cycles, inputQ.io.count)
       rdataReg := inputQ.io.count
       rstate := RState.COMPLETED
-    }.elsewhen(araddr === p.outq_r.U) {
-      outputQ.io.deq.ready := true.B
-      if (debugprint) printf("%d: out rd valid=%d bits=%d\n", cycles,
-        outputQ.io.deq.valid, outputQ.io.deq.bits)
+    }.elsewhen(araddr >= p.outq_r.U &&
+      araddr < (p.outq_r + nbytesperout).U) {
+      val wordoffset = if (nwordsperout == 1) 0.U else
+        ((araddr - p.outq_r.U) >> 2.U)(log2Ceil(nwordsperout) - 1, 0)
+      val isLastWord = wordoffset === (nwordsperout - 1).U
+      val outWords = outputQ.io.deq.bits.pad(nwordsperout * axibw).asTypeOf(Vec(nwordsperout, UInt(axibw.W)))
+      if (debugprint) printf("%d: out rd valid=%d word=%d bits=%d\n", cycles,
+        outputQ.io.deq.valid, wordoffset, outputQ.io.deq.bits)
       when(outputQ.io.deq.valid) {
-        rdataReg := outputQ.io.deq.bits
+        rdataReg := outWords(wordoffset)
+        when(isLastWord) {
+          outputQ.io.deq.ready := true.B
+        }
       }.otherwise {
         rdataReg := p.const1.U
       }
