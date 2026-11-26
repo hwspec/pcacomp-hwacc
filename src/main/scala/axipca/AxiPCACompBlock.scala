@@ -27,6 +27,7 @@ case class PCABlockModuleParams( // Note: do not put default value here
                                  start_feed_w : Long, // start feeding queued rows into the dut
                                  drained_r : Long,
                                  inq_cnt_r : Long, // returns the input Q count
+                                 feed_stall_cycles_r : Long, // cycles spent in Feeding without dequeuing a row (resets on start_feed_w)
                                  outq_r : Long, // reads one output entry, word by word (multi-word region); dequeues on the last word
                                  outq_cnt_r : Long,
                                  fillup_w : Long, // filling up a row staging buf (multi-word region)
@@ -66,6 +67,7 @@ object PCABlockModuleParams {
       iem_commit_w = 0x60,
       commit_w = 0x80, start_feed_w = 0x90,
       drained_r = 0xA0, inq_cnt_r = 0xB0,
+      feed_stall_cycles_r = 0xC0,
       outq_cnt_r = 0xD0,
       fillup_w = 0x1000,
       iem_data_w = 0x2000, iem_verify_r = 0x3000,
@@ -252,6 +254,17 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
     }
   }
 
+  // counts Feeding cycles that don't dequeue a row (e.g. the one cycle that
+  // detects an empty inputQ and moves to Draining). The feed path currently
+  // has no backpressure back from the dut, so this is always a small
+  // constant today; it's here so a future backpressure path (e.g. the dut
+  // gating indatavalid) shows up as a rising count instead of silently
+  // vanishing into the overall feed/drain duration. Resets on start_feed_w.
+  val feedStallCyclesReg = withReset(combinedReset) { RegInit(0.U(32.W)) }
+  when(inputFeedStatusReg === InputFeedSeq.Feeding && !inputQ.io.deq.fire) {
+    feedStallCyclesReg := feedStallCyclesReg + 1.U
+  }
+
   // IEM registers: rowid/iempos are level-held (shared by update and
   // verify); updateIEM fires as a one-shot pulse from the AXI write decode
   // below, verifyIEM is a level gated by iemVerifyModeReg.
@@ -348,6 +361,7 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
       inputFeedStatusReg := InputFeedSeq.Feeding
       drainingCntReg := p.drain_cycles.U
       drainedReg := false.B
+      feedStallCyclesReg := 0.U
     }.elsewhen(a >= p.fillup_w.U &&
       a < (p.fillup_w + nbytesperrow).U) {
       if (nwordsperrow == 1) {
@@ -430,6 +444,10 @@ class AxiPCACompBlock(p : PCABlockModuleParams, debugprint: Boolean = false)
     }.elsewhen(araddr === p.inq_cnt_r.U) {
       if (debugprint) printf("%d: inqcnt rd %d\n", cycles, inputQ.io.count)
       rdataReg := inputQ.io.count
+      rstate := RState.COMPLETED
+    }.elsewhen(araddr === p.feed_stall_cycles_r.U) {
+      if (debugprint) printf("%d: feedstallcycles rd %d\n", cycles, feedStallCyclesReg)
+      rdataReg := feedStallCyclesReg
       rstate := RState.COMPLETED
     }.elsewhen(araddr >= p.outq_r.U &&
       araddr < (p.outq_r + nbytesperout).U) {

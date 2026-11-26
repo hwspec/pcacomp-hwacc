@@ -69,6 +69,7 @@ async def start_feed_and_drain(dut, maxloopcnt=10000):
         drained = await dut.readWord(dut.p.drained_r)
         tries += 1
         assert tries < maxloopcnt, "AxiPCACompBlock did not drain in time"
+    return await dut.readWord(dut.p.feed_stall_cycles_r)
 
 
 @cocotb.test()
@@ -102,7 +103,11 @@ async def tb_base(cocotb_dut):
         await commit_row(dut, rowid, pixrows[rowid], pxbw, nwordsperrow)
     await dut.expectWord(dut.p.inq_cnt_r, h)
 
-    await start_feed_and_drain(dut)
+    feed_stall_cycles = await start_feed_and_drain(dut)
+    # no backpressure on the feed path today: the only Feeding cycle that
+    # doesn't dequeue a row is the one that finds the queue empty and moves
+    # to Draining, so this is always exactly 1, independent of h/inqsize.
+    assert feed_stall_cycles == 1, f"feed stall cycles={feed_stall_cycles}, expected 1"
 
     await dut.expectWord(dut.p.outq_cnt_r, 1)
     res = await dut.readWord(dut.p.outq_r)

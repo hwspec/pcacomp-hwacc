@@ -66,12 +66,13 @@ class AxiPCACompBlockSpec extends AnyFlatSpec with ChiselSim {
     bfm.writeVal(p.commit_w, rowid)
   }
 
-  def startFeedAndDrain(bfm: Axi4Lite32BFM[AxiPCACompBlock], p: PCABlockModuleParams): Unit = {
+  def startFeedAndDrain(bfm: Axi4Lite32BFM[AxiPCACompBlock], p: PCABlockModuleParams): BigInt = {
     bfm.writeVal(p.start_feed_w, 1)
     var drained = false
     while (!drained) {
       if (bfm.readVal(p.drained_r) > 0) drained = true
     }
+    bfm.readVal(p.feed_stall_cycles_r)
   }
 
   def testAxiPCACompBlock(cfg: PCAConfig, td: PCATestData, blockid: Int): Unit = {
@@ -97,7 +98,12 @@ class AxiPCACompBlockSpec extends AnyFlatSpec with ChiselSim {
       }
       bfm.expectVal(p.inq_cnt_r, cfg.h)
 
-      startFeedAndDrain(bfm, p)
+      val feedStallCycles = startFeedAndDrain(bfm, p)
+      // the feed path has no backpressure back from the dut, so the only
+      // Feeding cycle that doesn't dequeue a row is the one that finds the
+      // queue empty and moves to Draining -- always exactly 1, independent
+      // of cfg.h or inqsize.
+      assert(feedStallCycles == 1, s"feed stall cycles=$feedStallCycles, expected 1")
 
       bfm.expectVal(p.outq_cnt_r, 1)
       val res = readWide(bfm, p.outq_r, dut.nwordsperout)
