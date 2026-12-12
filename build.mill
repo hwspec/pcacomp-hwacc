@@ -1,0 +1,53 @@
+//| mill-version: 1.4.1
+//| mill-jvm-version: system
+package build
+
+import mill.*
+import mill.javalib.PublishModule
+import mill.javalib.publish.*
+import mill.scalalib.*
+import millbuild.*
+
+object `package` extends SbtModule, PublishModule {
+
+  def mvnDeps = Seq(Deps.chisel, Deps.playJson, Deps.garageworks)
+
+  def scalaVersion = "2.13.18"
+
+  def scalacOptions = Seq(
+    "-language:reflectiveCalls",
+    "-deprecation",
+    "-feature",
+    "-Xcheckinit",
+    "-Ymacro-annotations"
+  )
+
+  def scalacPluginMvnDeps = Seq(Deps.chiselPlugin)
+
+  def artifactName = "pca-comp"
+
+  def pomSettings = PomSettings(
+    "pca-comp",
+    "com.github.kazutomo",
+    "",
+    Seq(),
+    VersionControl(None, None, None, None),
+    Seq()
+  )
+
+  def publishVersion = "0.4.0"
+
+  def repositories =
+    Seq("https://central.sonatype.com/repository/maven-snapshots/")
+
+  object test extends SbtTests, TestModule.ScalaTest {
+
+    def mvnDeps = Seq(Deps.scalatest)
+
+    def testParallelism = false
+
+    def testSandboxWorkingDir = false
+
+  }
+
+}
